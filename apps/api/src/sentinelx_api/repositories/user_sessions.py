@@ -24,7 +24,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from sentinelx_api.db import utcnow
-from sentinelx_api.models.identity import UserSession, validate_token_digest
+from sentinelx_api.models.identity import User, UserSession, validate_token_digest
 from sentinelx_api.security.tokens import (
     SessionTokenClaims,
     decode_session_token,
@@ -32,7 +32,15 @@ from sentinelx_api.security.tokens import (
 )
 
 
-def _as_utc(value: datetime) -> datetime:
+def _require_utc(value: datetime, field_name: str) -> datetime:
+    """Validate that a caller-supplied datetime is timezone-aware and normalize to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _read_db_utc(value: datetime) -> datetime:
+    """Normalize DB-returned datetimes (e.g. SQLite naive storage) to UTC."""
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
@@ -53,10 +61,10 @@ class UserSessionRepository:
     ) -> UserSession:
         """Persist a new active session using its SHA-256 token digest."""
         validated_digest = validate_token_digest(token_digest)
-        resolved_created = _as_utc(created_at) if created_at is not None else utcnow()
-        if expires_at.tzinfo is None:
-            raise ValueError("expires_at must be timezone-aware")
-        resolved_expires = _as_utc(expires_at)
+        resolved_created = (
+            _require_utc(created_at, "created_at") if created_at is not None else utcnow()
+        )
+        resolved_expires = _require_utc(expires_at, "expires_at")
         if resolved_expires <= resolved_created:
             raise ValueError("expires_at must be strictly after created_at")
 
@@ -80,28 +88,29 @@ class UserSessionRepository:
         expected_session_id: uuid.UUID | None = None,
         expected_user_id: uuid.UUID | None = None,
     ) -> UserSession | None:
-        """Return an unrevoked, unexpired session matching the digest and optional bindings."""
+        """Return an unrevoked, unexpired session belonging to an active user."""
+        current_time = _require_utc(now, "now") if now is not None else utcnow()
         try:
             validated_digest = validate_token_digest(token_digest)
         except ValueError:
             return None
 
-        current_time = _as_utc(now) if now is not None else utcnow()
         conditions = [
             UserSession.token_digest == validated_digest,
             UserSession.revoked_at.is_(None),
             UserSession.expires_at > current_time,
+            User.is_active.is_(True),
         ]
         if expected_session_id is not None:
             conditions.append(UserSession.id == expected_session_id)
         if expected_user_id is not None:
             conditions.append(UserSession.user_id == expected_user_id)
 
-        stmt = select(UserSession).where(*conditions)
+        stmt = select(UserSession).join(User, UserSession.user_id == User.id).where(*conditions)
         record = session.scalar(stmt)
         if record is None:
             return None
-        if record.revoked_at is not None or _as_utc(record.expires_at) <= current_time:
+        if record.revoked_at is not None or _read_db_utc(record.expires_at) <= current_time:
             return None
         if not hmac.compare_digest(record.token_digest, validated_digest):
             return None
@@ -115,13 +124,14 @@ class UserSessionRepository:
         secret_key: str,
         now: datetime | None = None,
     ) -> tuple[UserSession, SessionTokenClaims] | None:
-        """Verify JWT signature/claims and confirm an active matching DB session.
+        """Verify JWT signature/claims and confirm an active session for an active user.
 
         Raises TokenValidationError for malformed, expired, or forged JWTs.
-        Returns None if the DB session is missing, revoked, expired, or mismatched.
+        Returns None if the DB session is missing, revoked, expired, mismatched,
+        or belongs to an inactive user.
         """
+        current_time = _require_utc(now, "now") if now is not None else utcnow()
         claims = decode_session_token(raw_token, secret_key=secret_key)
-        current_time = _as_utc(now) if now is not None else utcnow()
         if claims.expires_at <= current_time:
             return None
 
@@ -148,8 +158,11 @@ class UserSessionRepository:
         *,
         used_at: datetime | None = None,
     ) -> bool:
-        """Atomically advance last_used_at if the session is still active."""
-        current_time = _as_utc(used_at) if used_at is not None else utcnow()
+        """Atomically advance last_used_at if the session and user are active."""
+        current_time = _require_utc(used_at, "used_at") if used_at is not None else utcnow()
+        active_user_exists = (
+            select(User.id).where(User.id == UserSession.user_id, User.is_active.is_(True)).exists()
+        )
         stmt = (
             update(UserSession)
             .where(
@@ -160,6 +173,7 @@ class UserSessionRepository:
                     UserSession.last_used_at.is_(None),
                     UserSession.last_used_at < current_time,
                 ),
+                active_user_exists,
             )
             .values(last_used_at=current_time)
             .execution_options(synchronize_session="fetch")
@@ -177,7 +191,9 @@ class UserSessionRepository:
         revoked_at: datetime | None = None,
     ) -> bool:
         """Atomically revoke an active session without overwriting an existing revoked_at."""
-        current_time = _as_utc(revoked_at) if revoked_at is not None else utcnow()
+        current_time = (
+            _require_utc(revoked_at, "revoked_at") if revoked_at is not None else utcnow()
+        )
         conditions = [
             UserSession.id == session_id,
             UserSession.revoked_at.is_(None),
@@ -203,7 +219,9 @@ class UserSessionRepository:
         revoked_at: datetime | None = None,
     ) -> int:
         """Atomically revoke all unrevoked sessions belonging to a user."""
-        current_time = _as_utc(revoked_at) if revoked_at is not None else utcnow()
+        current_time = (
+            _require_utc(revoked_at, "revoked_at") if revoked_at is not None else utcnow()
+        )
         stmt = (
             update(UserSession)
             .where(

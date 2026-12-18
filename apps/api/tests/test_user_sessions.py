@@ -1,9 +1,10 @@
 """Unit and PostgreSQL integration tests for database-backed UserSession management."""
 
+import threading
 import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, event, inspect, text
@@ -189,6 +190,61 @@ def test_verify_active_session_token_bindings_and_expiration(db_session: Session
             mismatched_token,
             secret_key=TEST_SECRET,
             now=now + timedelta(minutes=1),
+        )
+        is None
+    )
+
+    # DB row whose jti matches and digest matches, but user_id differs from JWT sub, must fail.
+    user_bound_token, user_bound_claims = create_session_token(
+        user_id=user_a.id,
+        session_id=uuid.uuid4(),
+        secret_key=TEST_SECRET,
+        ttl_minutes=30,
+        now=now,
+    )
+    UserSessionRepository.create_session(
+        db_session,
+        session_id=user_bound_claims.session_id,
+        user_id=user_b.id,
+        token_digest=hash_token(user_bound_token),
+        expires_at=user_bound_claims.expires_at,
+        created_at=now,
+    )
+    db_session.commit()
+    assert (
+        UserSessionRepository.verify_active_session_token(
+            db_session,
+            user_bound_token,
+            secret_key=TEST_SECRET,
+            now=now + timedelta(minutes=1),
+        )
+        is None
+    )
+
+    # Exact expiration boundary (now == expires_at) must reject; 1s prior must pass.
+    assert (
+        UserSessionRepository.verify_active_session_token(
+            db_session,
+            token_a,
+            secret_key=TEST_SECRET,
+            now=claims_a.expires_at - timedelta(seconds=1),
+        )
+        is not None
+    )
+    assert (
+        UserSessionRepository.verify_active_session_token(
+            db_session,
+            token_a,
+            secret_key=TEST_SECRET,
+            now=claims_a.expires_at,
+        )
+        is None
+    )
+    assert (
+        UserSessionRepository.find_active_by_digest(
+            db_session,
+            hash_token(token_a),
+            now=claims_a.expires_at,
         )
         is None
     )
@@ -414,6 +470,148 @@ def test_revocation_last_used_and_transaction_control(db_session: Session) -> No
     )
 
 
+def test_inactive_user_session_is_rejected(db_session: Session) -> None:
+    user = _create_user(db_session, "deactivated@example.com")
+    db_session.commit()
+    now = datetime.now(UTC)
+    session_id = uuid.uuid4()
+    token, claims = create_session_token(
+        user_id=user.id,
+        session_id=session_id,
+        secret_key=TEST_SECRET,
+        ttl_minutes=30,
+        now=now,
+    )
+    digest = hash_token(token)
+    UserSessionRepository.create_session(
+        db_session,
+        session_id=session_id,
+        user_id=user.id,
+        token_digest=digest,
+        expires_at=claims.expires_at,
+        created_at=now,
+    )
+    db_session.commit()
+
+    # Active user authenticates normally.
+    assert (
+        UserSessionRepository.verify_active_session_token(
+            db_session,
+            token,
+            secret_key=TEST_SECRET,
+            now=now + timedelta(minutes=1),
+        )
+        is not None
+    )
+
+    # Deactivating the user must immediately invalidate session verification.
+    user.is_active = False
+    db_session.commit()
+    assert (
+        UserSessionRepository.find_active_by_digest(
+            db_session,
+            digest,
+            now=now + timedelta(minutes=2),
+        )
+        is None
+    )
+    assert (
+        UserSessionRepository.verify_active_session_token(
+            db_session,
+            token,
+            secret_key=TEST_SECRET,
+            now=now + timedelta(minutes=2),
+        )
+        is None
+    )
+    assert (
+        UserSessionRepository.update_last_used_at(
+            db_session,
+            session_id,
+            used_at=now + timedelta(minutes=2),
+        )
+        is False
+    )
+
+
+def test_naive_datetime_rejection_and_timezone_normalization(db_session: Session) -> None:
+    user = _create_user(db_session, "tz@example.com")
+    db_session.commit()
+
+    naive_dt = datetime(2026, 12, 18, 12, 0, 0)
+    aware_plus_530 = datetime(
+        2026,
+        12,
+        18,
+        17,
+        30,
+        0,
+        tzinfo=timezone(timedelta(hours=5, minutes=30)),
+    )
+    expires_plus_530 = aware_plus_530 + timedelta(minutes=30)
+
+    session_id = uuid.uuid4()
+    token, _ = create_session_token(
+        user_id=user.id,
+        session_id=session_id,
+        secret_key=TEST_SECRET,
+        ttl_minutes=30,
+        now=aware_plus_530,
+    )
+    digest = hash_token(token)
+
+    with pytest.raises(ValueError, match="created_at"):
+        UserSessionRepository.create_session(
+            db_session,
+            session_id=session_id,
+            user_id=user.id,
+            token_digest=digest,
+            expires_at=expires_plus_530,
+            created_at=naive_dt,
+        )
+    with pytest.raises(ValueError, match="expires_at"):
+        UserSessionRepository.create_session(
+            db_session,
+            session_id=session_id,
+            user_id=user.id,
+            token_digest=digest,
+            expires_at=naive_dt,
+            created_at=aware_plus_530,
+        )
+    with pytest.raises(ValueError, match="now"):
+        UserSessionRepository.find_active_by_digest(db_session, digest, now=naive_dt)
+    with pytest.raises(ValueError, match="now"):
+        UserSessionRepository.verify_active_session_token(
+            db_session, token, secret_key=TEST_SECRET, now=naive_dt
+        )
+    with pytest.raises(ValueError, match="used_at"):
+        UserSessionRepository.update_last_used_at(db_session, session_id, used_at=naive_dt)
+    with pytest.raises(ValueError, match="revoked_at"):
+        UserSessionRepository.revoke_session(db_session, session_id, revoked_at=naive_dt)
+    with pytest.raises(ValueError, match="revoked_at"):
+        UserSessionRepository.revoke_all_for_user(db_session, user.id, revoked_at=naive_dt)
+
+    # Non-UTC aware timestamps normalize cleanly to UTC.
+    record = UserSessionRepository.create_session(
+        db_session,
+        session_id=session_id,
+        user_id=user.id,
+        token_digest=digest,
+        expires_at=expires_plus_530,
+        created_at=aware_plus_530,
+    )
+    db_session.commit()
+    assert record.created_at.replace(tzinfo=UTC) == aware_plus_530.astimezone(UTC)
+    assert (
+        UserSessionRepository.find_active_by_digest(
+            db_session,
+            digest,
+            now=aware_plus_530 + timedelta(minutes=5),
+        )
+        is not None
+    )
+
+
 def test_postgres_session_lifecycle_and_concurrent_revocation() -> None:
     """Exercise UserSession persistence and concurrent revocation on real PostgreSQL."""
     settings = Settings(app_env="development")
@@ -490,6 +688,117 @@ def test_postgres_session_lifecycle_and_concurrent_revocation() -> None:
                     now=now + timedelta(minutes=1),
                 )
                 is None
+            )
+
+        # Race update_last_used_at against revoke_session on a fresh active session.
+        race_sid = uuid.uuid4()
+        race_token, race_claims = create_session_token(
+            user_id=user_id,
+            session_id=race_sid,
+            secret_key=TEST_SECRET,
+            ttl_minutes=30,
+            now=now,
+        )
+        with factory() as setup_race:
+            UserSessionRepository.create_session(
+                setup_race,
+                session_id=race_sid,
+                user_id=user_id,
+                token_digest=hash_token(race_token),
+                expires_at=race_claims.expires_at,
+                created_at=now,
+            )
+            setup_race.commit()
+
+        barrier = threading.Barrier(2)
+
+        def _race_update_last_used() -> bool:
+            with factory() as s:
+                barrier.wait(timeout=2.0)
+                updated = UserSessionRepository.update_last_used_at(
+                    s,
+                    race_sid,
+                    used_at=now + timedelta(minutes=2),
+                )
+                s.commit()
+                return updated
+
+        def _race_single_revoke() -> bool:
+            with factory() as s:
+                barrier.wait(timeout=2.0)
+                revoked = UserSessionRepository.revoke_session(
+                    s,
+                    race_sid,
+                    user_id=user_id,
+                    revoked_at=now + timedelta(minutes=3),
+                )
+                s.commit()
+                return revoked
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_update = pool.submit(_race_update_last_used)
+            f_revoke = pool.submit(_race_single_revoke)
+            assert f_revoke.result() is True
+            _ = f_update.result()
+
+        # Once revocation has committed, both verification and subsequent updates must fail.
+        with factory() as post_revoke:
+            assert (
+                UserSessionRepository.verify_active_session_token(
+                    post_revoke,
+                    race_token,
+                    secret_key=TEST_SECRET,
+                    now=now + timedelta(minutes=4),
+                )
+                is None
+            )
+            assert (
+                UserSessionRepository.update_last_used_at(
+                    post_revoke,
+                    race_sid,
+                    used_at=now + timedelta(minutes=5),
+                )
+                is False
+            )
+
+            # Deactivating the user on PostgreSQL must also reject an active session.
+            active_sid = uuid.uuid4()
+            active_tok, active_claims = create_session_token(
+                user_id=user_id,
+                session_id=active_sid,
+                secret_key=TEST_SECRET,
+                ttl_minutes=30,
+                now=now,
+            )
+            UserSessionRepository.create_session(
+                post_revoke,
+                session_id=active_sid,
+                user_id=user_id,
+                token_digest=hash_token(active_tok),
+                expires_at=active_claims.expires_at,
+                created_at=now,
+            )
+            post_revoke.execute(
+                text("UPDATE users SET is_active = false WHERE id = :uid"),
+                {"uid": user_id},
+            )
+            post_revoke.commit()
+            assert (
+                UserSessionRepository.verify_active_session_token(
+                    post_revoke,
+                    active_tok,
+                    secret_key=TEST_SECRET,
+                    now=now + timedelta(minutes=1),
+                )
+                is None
+            )
+            assert (
+                UserSessionRepository.update_last_used_at(
+                    post_revoke,
+                    active_sid,
+                    used_at=now + timedelta(minutes=1),
+                )
+                is False
             )
     finally:
         if user_id is not None:
