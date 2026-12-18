@@ -1,0 +1,49 @@
+# Lightweight local development dependencies.
+# Wazuh and its indexer are intentionally excluded.
+# Run Wazuh on a separate Linux VM or remote integration host.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinelx-postgres-dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelx}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_only_change_me}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - sentinelx_postgres_dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinelx} -d ${POSTGRES_DB:-sentinelx}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentinelx-dev
+
+  redis:
+    image: redis:7-alpine
+    container_name: sentinelx-redis-dev
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - sentinelx_redis_dev:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - sentinelx-dev
+
+volumes:
+  sentinelx_postgres_dev:
+  sentinelx_redis_dev:
+
+networks:
+  sentinelx-dev:
+    driver: bridge
