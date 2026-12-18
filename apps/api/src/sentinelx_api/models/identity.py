@@ -1,4 +1,4 @@
-"""Identity, tenancy, membership, and append-only audit log models."""
+"""Identity, tenancy, membership, user session, and append-only audit log models."""
 
 import uuid
 from datetime import datetime
@@ -23,6 +23,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from sentinelx_api.db import Base, utcnow
 
+_HEX_CHARS = frozenset("0123456789abcdef")
+
 
 def normalize_email(email: str) -> str:
     """Normalize an email address consistently for storage and case-insensitive lookup."""
@@ -30,6 +32,13 @@ def normalize_email(email: str) -> str:
     if not normalized or "@" not in normalized:
         raise ValueError("Email address must be a non-empty valid email string")
     return normalized
+
+
+def validate_token_digest(digest: str) -> str:
+    """Ensure only lowercase 64-character SHA-256 hex digests are stored."""
+    if len(digest) != 64 or any(ch not in _HEX_CHARS for ch in digest):
+        raise ValueError("token_digest must be a 64-character lowercase SHA-256 hex digest")
+    return digest
 
 
 class TenantStatus(StrEnum):
@@ -158,6 +167,10 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    sessions: Mapped[list["UserSession"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
     __table_args__ = (Index("uq_users_email_lower", func.lower(email), unique=True),)
 
@@ -254,3 +267,41 @@ class AuditLog(Base):
         default=utcnow,
         server_default=func.now(),
     )
+
+
+class UserSession(Base):
+    """Database-backed session record enabling server-verifiable revocation.
+
+    Stores only the SHA-256 hex digest of the issued session JWT; raw tokens are
+    never persisted.
+    """
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_digest", name="uq_user_sessions_token_digest"),
+        Index("ix_user_sessions_user_id", "user_id"),
+        Index("ix_user_sessions_expires_at", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped["User"] = relationship(back_populates="sessions")
+
+    @validates("token_digest")
+    def _validate_token_digest(self, _key: str, value: str) -> str:
+        return validate_token_digest(value)
