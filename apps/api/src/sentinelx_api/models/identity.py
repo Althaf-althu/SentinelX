@@ -19,9 +19,17 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from sentinelx_api.db import Base, utcnow
+
+
+def normalize_email(email: str) -> str:
+    """Normalize an email address consistently for storage and case-insensitive lookup."""
+    normalized = email.strip().lower()
+    if not normalized or "@" not in normalized:
+        raise ValueError("Email address must be a non-empty valid email string")
+    return normalized
 
 
 class TenantStatus(StrEnum):
@@ -150,6 +158,12 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+
+    __table_args__ = (Index("uq_users_email_lower", func.lower(email), unique=True),)
+
+    @validates("email")
+    def _validate_email(self, _key: str, value: str) -> str:
+        return normalize_email(value)
 
 
 class Membership(Base):

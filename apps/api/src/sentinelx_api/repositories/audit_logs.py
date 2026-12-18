@@ -8,12 +8,25 @@ from sqlalchemy.orm import Session
 
 from sentinelx_api.models.identity import AuditLog, AuditOutcome
 
+DEFAULT_AUDIT_LOG_LIMIT = 100
+MAX_AUDIT_LOG_LIMIT = 500
+
+
+def _validate_pagination(limit: int, offset: int) -> None:
+    if limit < 1 or limit > MAX_AUDIT_LOG_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_AUDIT_LOG_LIMIT}")
+    if offset < 0:
+        raise ValueError("offset must be greater than or equal to 0")
+
 
 class AuditLogRepository:
     """Append-only audit log persistence and scoped read access.
 
     Updates and deletes are intentionally omitted from this interface so
-    application code cannot mutate audit history.
+    application services do not mutate audit history. Repository restrictions
+    alone do not guarantee database-level immutability: direct SQL sessions,
+    privileged DB users, or migrations can still alter rows until runtime DB
+    role permissions (SELECT/INSERT only) and optional DB triggers are applied.
     """
 
     @staticmethod
@@ -47,14 +60,15 @@ class AuditLogRepository:
         session: Session,
         tenant_id: uuid.UUID,
         *,
-        limit: int = 100,
+        limit: int = DEFAULT_AUDIT_LOG_LIMIT,
         offset: int = 0,
     ) -> list[AuditLog]:
         """Return newest audit entries strictly scoped to a single tenant."""
+        _validate_pagination(limit, offset)
         stmt = (
             select(AuditLog)
             .where(AuditLog.tenant_id == tenant_id)
-            .order_by(AuditLog.created_at.desc())
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
             .limit(limit)
             .offset(offset)
         )
@@ -64,14 +78,15 @@ class AuditLogRepository:
     def list_platform_events(
         session: Session,
         *,
-        limit: int = 100,
+        limit: int = DEFAULT_AUDIT_LOG_LIMIT,
         offset: int = 0,
     ) -> list[AuditLog]:
         """Return platform-level audit entries where tenant_id is null."""
+        _validate_pagination(limit, offset)
         stmt = (
             select(AuditLog)
             .where(AuditLog.tenant_id.is_(None))
-            .order_by(AuditLog.created_at.desc())
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
             .limit(limit)
             .offset(offset)
         )

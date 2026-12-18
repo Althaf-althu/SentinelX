@@ -9,6 +9,7 @@ from sentinelx_api.models.identity import (
     TenantRole,
     TenantStatus,
     User,
+    normalize_email,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "TenantRole",
     "TenantStatus",
     "User",
+    "normalize_email",
 ]
