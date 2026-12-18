@@ -29,3 +29,14 @@ When RLS is introduced in a subsequent milestone, SQLAlchemy's connection pool r
    - MSSP staff and platform admins must still have explicit `memberships` rows for any customer tenant whose tenant-scoped data they access.
 4. **Pre-tenant auth context**:
    - Pre-tenant auth queries (`users`, `memberships`) should either use a narrow `SECURITY DEFINER` lookup function or a session variable `app.current_user_id` set via `SET LOCAL` so a user can only enumerate their own active memberships.
+
+## Audit Log Immutability Boundaries
+
+1. **Application-layer restriction is necessary but not sufficient**:
+   - `AuditLogRepository` intentionally exposes only `append` and scoped `list_*` read methods (no update or delete helpers).
+   - However, application repository conventions alone do **not** guarantee database immutability: raw SQLAlchemy sessions, ad-hoc SQL queries, or compromised credentials using a privileged role could still modify or delete rows.
+2. **Future PostgreSQL runtime-role enforcement**:
+   - When the split `NOSUPERUSER NOBYPASSRLS` runtime role is introduced, grant only `SELECT` and `INSERT` on `audit_logs` to the runtime role (explicitly omitting `UPDATE`, `DELETE`, and `TRUNCATE`).
+3. **Possible database-level enforcement (deferred)**:
+   - A `BEFORE UPDATE OR DELETE` trigger on `audit_logs` can reject row mutations even for higher-privileged connections (with explicit, audited exception paths only if legal/contractual retention deletion in `DATABASE_SCHEMA.md` §6 requires controlled purging).
+   - Do not claim cryptographic or WORM/immutable storage unless dedicated external append-only/object-lock storage is implemented.
