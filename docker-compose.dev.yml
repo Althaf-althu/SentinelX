@@ -12,7 +12,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-sentinelx}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_only_change_me}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - sentinelx_postgres_dev:/var/lib/postgresql/data
     healthcheck:
