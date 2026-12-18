@@ -80,6 +80,8 @@ class Settings(BaseSettings):
     invite_ttl_minutes: int = Field(default=60, ge=5, le=1440)
     cookie_secure: bool | None = None
     cookie_samesite: Literal["lax", "strict"] = "lax"
+    session_cookie_name: str = "sentinelx_session"
+    csrf_cookie_name: str = "sentinelx_csrf"
     max_request_body_bytes: int = Field(default=65536, ge=1024, le=1048576)
     argon2_max_concurrency: int = Field(default=4, ge=1, le=32)
     argon2_acquire_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)

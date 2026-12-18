@@ -1,11 +1,12 @@
 """FastAPI application factory for SentinelX."""
 
+import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sentinelx_api import __version__
 from sentinelx_api.api.v1 import api_v1_router
@@ -16,6 +17,146 @@ from sentinelx_api.logging import configure_logging
 from sentinelx_api.security.passwords import configure_password_concurrency
 
 logger = logging.getLogger(__name__)
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal signal raised when streamed request body exceeds max_bytes."""
+
+
+class MaxRequestBodySizeMiddleware:
+    """Pure ASGI middleware bounding Content-Length and chunked request bodies."""
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        content_length_raw: bytes | None = None
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"content-length":
+                content_length_raw = value
+                break
+
+        if content_length_raw is not None:
+            try:
+                declared_length = int(content_length_raw.decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                await _send_json_error(
+                    send,
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid Content-Length header",
+                )
+                return
+            if declared_length < 0:
+                await _send_json_error(
+                    send,
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid Content-Length header",
+                )
+                return
+            if declared_length > self.max_bytes:
+                await _send_json_error(
+                    send,
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Request payload too large",
+                )
+                return
+
+        total_bytes = 0
+        response_started = False
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def bounded_receive() -> Message:
+            nonlocal total_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                total_bytes += len(body)
+                if total_bytes > self.max_bytes:
+                    raise _PayloadTooLargeError()
+            return message
+
+        try:
+            await self.app(scope, bounded_receive, guarded_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                await _send_json_error(
+                    send,
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Request payload too large",
+                )
+
+
+class RequestIDMiddleware:
+    """Pure ASGI middleware attaching X-Request-ID and structured access logs."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id: str | None = None
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"x-request-id":
+                decoded = value.decode("latin-1").strip()
+                if decoded:
+                    request_id = decoded
+                break
+        if request_id is None:
+            request_id = str(uuid.uuid4())
+
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        status_code = 500
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("latin-1")))
+                message["headers"] = headers
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            logger.info(
+                "%s %s -> %s",
+                scope.get("method", ""),
+                scope.get("path", ""),
+                status_code,
+                extra={"request_id": request_id},
+            )
+
+
+async def _send_json_error(send: Send, *, status_code: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -40,30 +181,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = build_session_factory(engine)
 
     app.add_middleware(
+        MaxRequestBodySizeMiddleware,
+        max_bytes=resolved_settings.max_request_body_bytes,
+    )
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Tenant-ID", "X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-Tenant-ID",
+            "X-Request-ID",
+        ],
     )
-
-    @app.middleware("http")
-    async def attach_request_id(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
-        request.state.request_id = request_id
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        logger.info(
-            "%s %s -> %s",
-            request.method,
-            request.url.path,
-            response.status_code,
-            extra={"request_id": request_id},
-        )
-        return response
+    app.add_middleware(RequestIDMiddleware)
 
     @app.get("/healthz", response_model=HealthResponse, tags=["health"])
     def liveness() -> HealthResponse:
