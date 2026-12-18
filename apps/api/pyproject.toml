@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sentinelx-api"
+version = "0.1.0"
+description = "SentinelX FastAPI backend service"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14.0,<2.0",
+    "fastapi>=0.115.0,<1.0",
+    "psycopg[binary]>=3.2.0,<4.0",
+    "pydantic-settings>=2.6.0,<3.0",
+    "sqlalchemy>=2.0.36,<3.0",
+    "uvicorn[standard]>=0.32.0,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.28.0,<1.0",
+    "mypy>=1.13.0,<2.0",
+    "pytest>=8.3.0,<9.0",
+    "ruff>=0.8.0,<1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sentinelx_api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["sentinelx_api"]
