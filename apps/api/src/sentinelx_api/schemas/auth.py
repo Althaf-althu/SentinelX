@@ -42,3 +42,15 @@ class AuthMeResponse(BaseModel):
     is_platform_admin: bool
     session_id: uuid.UUID
     session_expires_at: datetime
+
+
+class LogoutResponse(BaseModel):
+    """Confirmation returned on POST /api/v1/auth/logout."""
+
+    detail: str
+
+
+class RevokeAllSessionsResponse(BaseModel):
+    """Summary returned on POST /api/v1/auth/sessions/revoke-all."""
+
+    revoked_count: int

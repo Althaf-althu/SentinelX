@@ -164,3 +164,63 @@ class AuthService:
             session_token=session_token,
             claims=claims,
         )
+
+    @staticmethod
+    def revoke_session(
+        session: Session,
+        *,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        revoked_at: datetime | None = None,
+    ) -> bool:
+        """Atomically revoke one session owned by user_id and append an audit log.
+
+        Does not commit or roll back ``session``.
+        """
+        revoked = UserSessionRepository.revoke_session(
+            session,
+            session_id,
+            user_id=user_id,
+            revoked_at=revoked_at,
+        )
+        AuditLogRepository.append(
+            session,
+            tenant_id=None,
+            actor_user_id=user_id,
+            action="auth.logout",
+            resource_type="user_session",
+            resource_id=str(session_id),
+            outcome=AuditOutcome.SUCCESS,
+            metadata={"revoked": revoked},
+        )
+        logger.info("auth.logout outcome=success")
+        return revoked
+
+    @staticmethod
+    def revoke_all_sessions(
+        session: Session,
+        *,
+        user_id: uuid.UUID,
+        revoked_at: datetime | None = None,
+    ) -> int:
+        """Atomically revoke all active sessions for user_id and append an audit log.
+
+        Does not commit or roll back ``session``.
+        """
+        revoked_count = UserSessionRepository.revoke_all_for_user(
+            session,
+            user_id,
+            revoked_at=revoked_at,
+        )
+        AuditLogRepository.append(
+            session,
+            tenant_id=None,
+            actor_user_id=user_id,
+            action="auth.sessions_revoked_all",
+            resource_type="user_session",
+            resource_id=str(user_id),
+            outcome=AuditOutcome.SUCCESS,
+            metadata={"revoked_count": revoked_count},
+        )
+        logger.info("auth.sessions_revoked_all outcome=success count=%d", revoked_count)
+        return revoked_count

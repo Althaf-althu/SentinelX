@@ -4,11 +4,17 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from sentinelx_api.security.csrf import parse_origin_tuple
+from sentinelx_api.security.rate_limit import (
+    IPNetwork,
+    cached_trusted_proxy_networks,
+    parse_trusted_proxy_networks,
+)
 
 MIN_AUTH_SECRET_LENGTH = 32
 _MIN_DISTINCT_SECRET_CHARS = 8
@@ -85,6 +91,37 @@ class Settings(BaseSettings):
     max_request_body_bytes: int = Field(default=65536, ge=1024, le=1048576)
     argon2_max_concurrency: int = Field(default=4, ge=1, le=32)
     argon2_acquire_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    redis_socket_timeout_seconds: float = Field(default=1.0, gt=0.1, le=10.0)
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: int = Field(default=300, ge=30, le=3600)
+    rate_limit_login_ip_max: int = Field(default=20, ge=1, le=1000)
+    rate_limit_login_account_ip_max: int = Field(default=5, ge=1, le=100)
+    rate_limit_account_window_seconds: int = Field(default=900, ge=60, le=7200)
+    rate_limit_account_delay_threshold: int = Field(default=10, ge=1, le=500)
+    rate_limit_account_delay_base_seconds: float = Field(default=0.25, gt=0.0, le=5.0)
+    rate_limit_account_delay_max_seconds: float = Field(default=2.0, gt=0.0, le=10.0)
+    rate_limit_fail_closed: bool | None = None
+    trusted_proxy_cidrs: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    trust_proxy_headers: bool | None = Field(default=None, exclude=True)
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def parse_trusted_proxy_cidrs_raw(cls, value: object) -> list[str]:
+        """Accept empty values, comma-separated CIDR strings, or lists of CIDRs."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("trusted_proxy_cidrs must be a list or comma-separated string")
+
+    @field_validator("trusted_proxy_cidrs")
+    @classmethod
+    def validate_trusted_proxy_cidrs(cls, cidrs: list[str]) -> list[str]:
+        """Validate IPv4/IPv6 trusted proxy CIDRs strictly and reject wildcard nets."""
+        networks = parse_trusted_proxy_networks(cidrs)
+        return [str(net) for net in networks]
 
     @field_validator("cors_origins", mode="before")
     @classmethod
@@ -142,28 +179,68 @@ class Settings(BaseSettings):
                 )
             self.database_url = SecretStr(db_val)
 
+        if self.trust_proxy_headers is True:
+            raise ValueError(
+                "TRUST_PROXY_HEADERS is removed; configure TRUSTED_PROXY_CIDRS instead"
+            )
+
+        is_prod_like = self.app_env in ("staging", "production")
+        redis_needed = self.redis_required or self.rate_limit_enabled
+
         if self.redis_url is None:
-            if self.redis_required and self.app_env in ("staging", "production"):
-                raise ValueError(
-                    "REDIS_URL must be explicitly configured when redis_required is true"
-                )
-            self.redis_url = SecretStr(_DEV_DEFAULT_REDIS_URL)
+            if is_prod_like:
+                if redis_needed:
+                    raise ValueError(
+                        "REDIS_URL must be explicitly configured in staging and production "
+                        "when redis_required or rate_limit_enabled is true"
+                    )
+            else:
+                self.redis_url = SecretStr(_DEV_DEFAULT_REDIS_URL)
         else:
             redis_val = self.redis_url.get_secret_value().strip()
-            if not redis_val.startswith(("redis://", "rediss://")):
+            if not redis_val or any(ch.isspace() for ch in redis_val):
+                raise ValueError("REDIS_URL must not be empty or contain whitespace")
+            try:
+                parsed_redis = urlparse(redis_val)
+            except ValueError as exc:
+                raise ValueError("REDIS_URL is malformed") from exc
+            if parsed_redis.scheme not in ("redis", "rediss"):
                 raise ValueError("REDIS_URL must use redis:// or rediss:// scheme")
-            if (
-                self.redis_required
-                and self.app_env in ("staging", "production")
-                and "replace_with_" in redis_val
+            if not parsed_redis.hostname:
+                raise ValueError("REDIS_URL must include a valid hostname")
+            try:
+                _ = parsed_redis.port
+            except ValueError as exc:
+                raise ValueError("REDIS_URL has an invalid port") from exc
+            if is_prod_like and (
+                "replace_with_" in redis_val
+                or "local_dev_only" in redis_val
+                or redis_val == _DEV_DEFAULT_REDIS_URL
             ):
-                raise ValueError("REDIS_URL must not use placeholders in staging/production")
+                raise ValueError(
+                    "REDIS_URL must not use development or placeholder values in staging/production"
+                )
             self.redis_url = SecretStr(redis_val)
 
         if self.cookie_secure is None:
             self.cookie_secure = self.app_env in ("staging", "production")
         elif self.app_env in ("staging", "production") and not self.cookie_secure:
             raise ValueError("COOKIE_SECURE must be true in staging and production")
+
+        if self.rate_limit_account_delay_max_seconds < self.rate_limit_account_delay_base_seconds:
+            raise ValueError(
+                "RATE_LIMIT_ACCOUNT_DELAY_MAX_SECONDS must be >= "
+                "RATE_LIMIT_ACCOUNT_DELAY_BASE_SECONDS"
+            )
+
+        must_fail_closed = is_prod_like and (self.rate_limit_enabled or self.redis_required)
+        if self.rate_limit_fail_closed is None:
+            self.rate_limit_fail_closed = must_fail_closed
+        elif must_fail_closed and not self.rate_limit_fail_closed:
+            raise ValueError(
+                "RATE_LIMIT_FAIL_CLOSED must be true in staging and production "
+                "when rate_limit_enabled or redis_required is true"
+            )
 
         return self
 
@@ -178,6 +255,16 @@ class Settings(BaseSettings):
         if self.database_url is None:
             raise RuntimeError("DATABASE_URL is not configured")
         return self.database_url.get_secret_value()
+
+    def resolved_redis_url(self) -> str:
+        """Return the validated Redis connection URL."""
+        if self.redis_url is None:
+            raise RuntimeError("REDIS_URL is not configured")
+        return self.redis_url.get_secret_value()
+
+    def parsed_trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        """Return cached, immutable IPv4/IPv6 network objects for trusted reverse proxies."""
+        return cached_trusted_proxy_networks(tuple(self.trusted_proxy_cidrs))
 
 
 @lru_cache

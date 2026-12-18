@@ -417,15 +417,17 @@ def test_settings_fail_closed_for_secrets_urls_cookies_and_cors() -> None:
                 _env_file=None,
             )
 
-    # REDIS_URL is optional unless redis_required=True in staging/production.
+    # REDIS_URL is optional in staging/prod only when redis_required and rate_limit_enabled=False.
     prod_without_redis = Settings(
         app_env="production",
         auth_secret_key=TEST_SECRET,
         database_url=TEST_DB_URL,
         redis_required=False,
+        rate_limit_enabled=False,
         _env_file=None,
     )
     assert prod_without_redis.cookie_secure is True
+    assert prod_without_redis.redis_url is None
 
     with pytest.raises(ValidationError):
         Settings(
@@ -454,6 +456,7 @@ def test_settings_fail_closed_for_secrets_urls_cookies_and_cors() -> None:
                 app_env=env,
                 auth_secret_key=TEST_SECRET,
                 database_url=TEST_DB_URL,
+                rate_limit_enabled=False,
                 cookie_secure=False,
                 _env_file=None,
             )

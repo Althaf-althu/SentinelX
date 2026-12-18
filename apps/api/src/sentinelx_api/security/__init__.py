@@ -1,4 +1,4 @@
-"""Security primitives for password hashing, signed tokens, and CSRF checks."""
+"""Security primitives for password hashing, signed tokens, rate limits, and CSRF checks."""
 
 from sentinelx_api.security.csrf import (
     parse_origin_tuple,
@@ -19,6 +19,18 @@ from sentinelx_api.security.passwords import (
     validate_password_policy,
     verify_dummy_password,
     verify_password,
+)
+from sentinelx_api.security.rate_limit import (
+    RATE_LIMIT_KEY_PURPOSE,
+    LoginRateLimiter,
+    RateLimitBackendUnavailableError,
+    RateLimitCheckResult,
+    RateLimitExceededError,
+    cached_trusted_proxy_networks,
+    derive_rate_limit_hmac_key,
+    extract_client_ip,
+    normalize_rate_limit_account,
+    parse_trusted_proxy_networks,
 )
 from sentinelx_api.security.tokens import (
     JWT_ALGORITHM,
@@ -49,20 +61,30 @@ __all__ = [
     "MAX_PASSWORD_LENGTH",
     "MIN_PASSWORD_LENGTH",
     "MIN_TOKEN_SECRET_BYTES",
+    "RATE_LIMIT_KEY_PURPOSE",
     "InviteTokenClaims",
+    "LoginRateLimiter",
     "PasswordHashingBusyError",
+    "RateLimitBackendUnavailableError",
+    "RateLimitCheckResult",
+    "RateLimitExceededError",
     "SessionTokenClaims",
     "TokenPurpose",
     "TokenValidationError",
+    "cached_trusted_proxy_networks",
     "configure_password_concurrency",
     "create_invite_token",
     "create_session_token",
     "decode_invite_token",
     "decode_session_token",
+    "derive_rate_limit_hmac_key",
+    "extract_client_ip",
     "generate_csrf_token",
     "hash_password",
     "hash_token",
+    "normalize_rate_limit_account",
     "parse_origin_tuple",
+    "parse_trusted_proxy_networks",
     "validate_csrf_token",
     "validate_origin_or_referer",
     "validate_password_policy",

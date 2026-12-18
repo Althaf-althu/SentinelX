@@ -167,6 +167,7 @@ def test_production_cookie_sets_secure_flag() -> None:
         auth_secret_key=TEST_SECRET,
         database_url="postgresql+psycopg://sentinelx:prod_pw@db.internal:5432/sentinelx",
         cors_origins=["https://app.sentinelx.example"],
+        rate_limit_enabled=False,
         _env_file=None,
     )
     app = create_app(settings)

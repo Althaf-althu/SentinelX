@@ -5,6 +5,8 @@ from sentinelx_api.schemas.auth import (
     AuthMeResponse,
     LoginRequest,
     LoginResponse,
+    LogoutResponse,
+    RevokeAllSessionsResponse,
 )
 
 __all__ = [
@@ -12,4 +14,6 @@ __all__ = [
     "AuthenticatedUserResponse",
     "LoginRequest",
     "LoginResponse",
+    "LogoutResponse",
+    "RevokeAllSessionsResponse",
 ]

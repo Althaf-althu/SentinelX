@@ -3,6 +3,8 @@
 import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +17,7 @@ from sentinelx_api.config import Settings, get_settings
 from sentinelx_api.db import build_engine, build_session_factory
 from sentinelx_api.logging import configure_logging
 from sentinelx_api.security.passwords import configure_password_concurrency
+from sentinelx_api.security.rate_limit import LoginRateLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -168,17 +171,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         acquire_timeout_seconds=resolved_settings.argon2_acquire_timeout_seconds,
     )
 
+    engine = build_engine(resolved_settings)
+    rate_limiter = LoginRateLimiter.from_settings(resolved_settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            rate_limiter.close()
+
     app = FastAPI(
         title=resolved_settings.app_name,
         version=__version__,
         docs_url="/docs" if resolved_settings.app_env != "production" else None,
         redoc_url=None,
+        lifespan=lifespan,
     )
 
-    engine = build_engine(resolved_settings)
     app.state.settings = resolved_settings
     app.state.db_engine = engine
     app.state.session_factory = build_session_factory(engine)
+    app.state.login_rate_limiter = rate_limiter
 
     app.add_middleware(
         MaxRequestBodySizeMiddleware,
