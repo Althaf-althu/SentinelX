@@ -1,15 +1,46 @@
-"""Database engine, session factory, and health check helpers."""
+"""Database engine, declarative base, session factory, and health helpers.
+
+Tenant Isolation & Connection Pooling Design (pre-RLS foundation):
+- Pooled connections are shared across requests and tenants. Never issue
+  session-scoped ``SET app.current_tenant_id`` statements on pooled connections.
+- When PostgreSQL RLS is enabled in a later milestone, tenant context must be
+  bound per transaction via ``SET LOCAL app.current_tenant_id = '<uuid>'``
+  inside an explicit transaction using a dedicated ``NOBYPASSRLS`` application
+  role (distinct from the migration owner role).
+- Authentication and membership discovery execute before a tenant is chosen and
+  must remain strictly scoped to the authenticated principal.
+"""
 
 import logging
 from collections.abc import Generator
+from datetime import UTC, datetime
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, MetaData, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from sentinelx_api.config import Settings
 
 logger = logging.getLogger(__name__)
+
+NAMING_CONVENTION: dict[str, str] = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
+class Base(DeclarativeBase):
+    """Shared declarative base for all SentinelX SQLAlchemy models."""
+
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+def utcnow() -> datetime:
+    """Return current timezone-aware UTC timestamp."""
+    return datetime.now(UTC)
 
 
 def build_engine(settings: Settings) -> Engine:
