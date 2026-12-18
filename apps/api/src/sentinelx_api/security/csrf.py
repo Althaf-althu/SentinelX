@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
 
-def _parse_origin_tuple(raw_url: str, *, allow_path: bool) -> tuple[str, str, int] | None:
+def parse_origin_tuple(raw_url: str, *, allow_path: bool) -> tuple[str, str, int] | None:
     """Parse an Origin or Referer URL into (scheme, hostname, effective_port)."""
     value = raw_url.strip()
     if not value or value.lower() == "null":
@@ -24,7 +24,7 @@ def _parse_origin_tuple(raw_url: str, *, allow_path: bool) -> tuple[str, str, in
         return None
     if not parsed.hostname:
         return None
-    if not allow_path and (parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+    if not allow_path and (parsed.path != "" or parsed.query or parsed.fragment):
         return None
 
     try:
@@ -53,17 +53,17 @@ def validate_origin_or_referer(
     normalized_allowed = {
         parsed
         for item in allowed_origins
-        if (parsed := _parse_origin_tuple(item, allow_path=False)) is not None
+        if (parsed := parse_origin_tuple(item, allow_path=False)) is not None
     }
     if not normalized_allowed:
         return False
 
     if origin is not None:
-        parsed_origin = _parse_origin_tuple(origin, allow_path=False)
+        parsed_origin = parse_origin_tuple(origin, allow_path=False)
         return parsed_origin in normalized_allowed if parsed_origin is not None else False
 
     if referer is not None:
-        parsed_referer = _parse_origin_tuple(referer, allow_path=True)
+        parsed_referer = parse_origin_tuple(referer, allow_path=True)
         return parsed_referer in normalized_allowed if parsed_referer is not None else False
 
     return not require_header

@@ -46,7 +46,7 @@ def utcnow() -> datetime:
 def build_engine(settings: Settings) -> Engine:
     """Create a SQLAlchemy engine from typed settings."""
     connect_args: dict[str, object] = {}
-    db_url = settings.database_url.get_secret_value()
+    db_url = settings.resolved_database_url()
     if db_url.startswith("postgresql"):
         connect_args["connect_timeout"] = settings.db_connect_timeout_seconds
     return create_engine(

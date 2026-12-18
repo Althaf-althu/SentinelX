@@ -13,6 +13,7 @@ from sentinelx_api.api.v1.health import HealthResponse
 from sentinelx_api.config import Settings, get_settings
 from sentinelx_api.db import build_engine, build_session_factory
 from sentinelx_api.logging import configure_logging
+from sentinelx_api.security.passwords import configure_password_concurrency
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Construct and configure the FastAPI application."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
+    configure_password_concurrency(
+        max_concurrency=resolved_settings.argon2_max_concurrency,
+        acquire_timeout_seconds=resolved_settings.argon2_acquire_timeout_seconds,
+    )
 
     app = FastAPI(
         title=resolved_settings.app_name,

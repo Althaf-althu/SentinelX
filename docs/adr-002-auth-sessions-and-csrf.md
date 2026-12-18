@@ -22,9 +22,17 @@ Clearing an HTTP-only cookie alone does not revoke a stateless JWT if the cookie
 - **CSRF validation**:
   - All authenticated state-changing browser requests (`POST`, `PUT`, `PATCH`, `DELETE`, including `POST /api/v1/auth/logout`) must pass:
     1. `X-CSRF-Token` header matching the `csrf` claim inside the verified `sentinelx_session` JWT via constant-time `hmac.compare_digest`.
-    2. `Origin` (or `Referer` fallback) parsed by `(scheme, hostname, effective_port)` and matched against configured `CORS_ORIGINS` (rejecting `"null"` origins, mismatched ports/schemes, and malformed headers).
+    2. `Origin` (or `Referer` fallback) parsed by `(scheme, hostname, effective_port)` and matched against configured `CORS_ORIGINS`.
+  - **Fail-closed origin rules**:
+    - `Origin` headers must carry no path (trailing `/` is rejected), no query/fragment, no userinfo, and must not be `"null"`.
+    - If **both** `Origin` and `Referer` are missing on a state-changing browser request (`require_header=True`), validation fails closed and rejects the request.
+    - `CORS_ORIGINS` is validated strictly at startup so invalid entries fail configuration load rather than silently weakening CSRF checks.
 
-## 3. Single-Use, Bound Invitation Tokens
+## 3. Argon2id Resource Bounds
+
+- `hash_password`, `verify_password`, and `verify_dummy_password` share a `threading.BoundedSemaphore` (`ARGON2_MAX_CONCURRENCY`, default `4`, timeout `ARGON2_ACQUIRE_TIMEOUT_SECONDS`, default `2.0s`) to prevent concurrent login bursts from exhausting memory or CPU on an 8 GB host.
+
+## 4. Single-Use, Bound Invitation Tokens
 
 - Invitations use signed short-lived JWTs (`purpose="tenant_invite"`, default TTL 60 minutes) bound to exact `jti`, `membership_id`, `user_id`, and `tenant_id`.
 - Acceptance verifies both the JWT claims and that the target `Membership` is still in `INVITED` status (with single-use tracking so replay is impossible).

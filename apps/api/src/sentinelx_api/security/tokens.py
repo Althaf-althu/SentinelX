@@ -1,6 +1,7 @@
 """Signed JWT utilities for server-verifiable sessions and single-use invitations."""
 
 import hashlib
+import math
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from jwt import InvalidTokenError
 JWT_ALGORITHM = "HS256"
 JWT_ISSUER = "sentinelx"
 JWT_AUDIENCE = "sentinelx-api"
+MIN_TOKEN_SECRET_BYTES = 32
 
 
 class TokenPurpose(StrEnum):
@@ -60,19 +62,37 @@ def hash_token(raw_value: str) -> str:
     return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
 
 
+def _validate_secret_key(secret_key: str) -> str:
+    if not isinstance(secret_key, str) or not secret_key.strip():
+        raise TokenValidationError("Signing secret key is required")
+    if len(secret_key.encode("utf-8")) < MIN_TOKEN_SECRET_BYTES:
+        raise TokenValidationError(
+            f"Signing secret key must be at least {MIN_TOKEN_SECRET_BYTES} bytes"
+        )
+    return secret_key
+
+
 def _parse_uuid(value: object, field_name: str) -> uuid.UUID:
     if not isinstance(value, str):
         raise TokenValidationError(f"Missing or invalid UUID claim: {field_name}")
     try:
-        return uuid.UUID(value)
+        parsed = uuid.UUID(value)
     except ValueError as exc:
         raise TokenValidationError(f"Invalid UUID format for claim: {field_name}") from exc
+    if str(parsed) != value:
+        raise TokenValidationError(f"Non-canonical UUID format for claim: {field_name}")
+    return parsed
 
 
 def _parse_epoch_datetime(value: object, field_name: str) -> datetime:
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TokenValidationError(f"Missing or invalid timestamp claim: {field_name}")
-    return datetime.fromtimestamp(value, tz=UTC)
+    if not math.isfinite(value):
+        raise TokenValidationError(f"Non-finite timestamp claim: {field_name}")
+    try:
+        return datetime.fromtimestamp(value, tz=UTC)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise TokenValidationError(f"Out-of-range timestamp claim: {field_name}") from exc
 
 
 def _decode_strict_jwt(
@@ -82,13 +102,14 @@ def _decode_strict_jwt(
     expected_purpose: TokenPurpose,
     required_claims: list[str],
 ) -> dict[str, Any]:
-    if not token or not secret_key:
-        raise TokenValidationError("Token and secret key are required")
+    if not token:
+        raise TokenValidationError("Token is required")
+    validated_secret = _validate_secret_key(secret_key)
     try:
         required = ["exp", "iat", "sub", "jti", "iss", "aud", "purpose", *required_claims]
         payload: dict[str, Any] = jwt.decode(
             token,
-            secret_key,
+            validated_secret,
             algorithms=[JWT_ALGORITHM],
             issuer=JWT_ISSUER,
             audience=JWT_AUDIENCE,
@@ -113,6 +134,7 @@ def create_session_token(
     now: datetime | None = None,
 ) -> tuple[str, SessionTokenClaims]:
     """Create a signed session JWT bound to a DB session ID and CSRF nonce."""
+    validated_secret = _validate_secret_key(secret_key)
     if ttl_minutes < 1:
         raise ValueError("ttl_minutes must be positive")
     issued_at = (now or datetime.now(UTC)).astimezone(UTC)
@@ -129,7 +151,7 @@ def create_session_token(
         "iat": int(issued_at.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
-    encoded = jwt.encode(payload, secret_key, algorithm=JWT_ALGORITHM)
+    encoded = jwt.encode(payload, validated_secret, algorithm=JWT_ALGORITHM)
     claims = SessionTokenClaims(
         user_id=user_id,
         session_id=session_id,
@@ -172,6 +194,7 @@ def create_invite_token(
     now: datetime | None = None,
 ) -> tuple[str, InviteTokenClaims]:
     """Create a short-lived, single-use invitation JWT bound to membership, user, and tenant."""
+    validated_secret = _validate_secret_key(secret_key)
     if ttl_minutes < 1:
         raise ValueError("ttl_minutes must be positive")
     issued_at = (now or datetime.now(UTC)).astimezone(UTC)
@@ -189,7 +212,7 @@ def create_invite_token(
         "iat": int(issued_at.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
-    encoded = jwt.encode(payload, secret_key, algorithm=JWT_ALGORITHM)
+    encoded = jwt.encode(payload, validated_secret, algorithm=JWT_ALGORITHM)
     claims = InviteTokenClaims(
         token_id=resolved_token_id,
         membership_id=membership_id,
