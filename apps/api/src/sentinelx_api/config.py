@@ -1,11 +1,21 @@
 """Application configuration loaded from environment variables."""
 
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+MIN_AUTH_SECRET_LENGTH = 32
+_DISALLOWED_SECRET_PREFIXES = ("replace_with_", "changeme", "dev-secret", "test-secret")
+
+
+@lru_cache(maxsize=1)
+def _ephemeral_test_secret() -> str:
+    """Return a process-local random signing secret for isolated app_env='test' runs."""
+    return secrets.token_urlsafe(32)
 
 
 def _default_env_file() -> Path | None:
@@ -40,6 +50,13 @@ class Settings(BaseSettings):
     db_pool_pre_ping: bool = True
     db_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
 
+    auth_secret_key: SecretStr | None = None
+    session_ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    invite_ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    cookie_secure: bool | None = None
+    cookie_samesite: Literal["lax", "strict"] = "lax"
+    max_request_body_bytes: int = Field(default=65536, ge=1024, le=1048576)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
@@ -58,6 +75,38 @@ class Settings(BaseSettings):
         if "*" in origins:
             raise ValueError("Wildcard '*' CORS origin is not permitted")
         return origins
+
+    @model_validator(mode="after")
+    def validate_security_settings(self) -> "Settings":
+        """Fail closed when auth secrets or secure cookie settings are invalid."""
+        if self.auth_secret_key is None:
+            if self.app_env == "test":
+                self.auth_secret_key = SecretStr(_ephemeral_test_secret())
+            else:
+                raise ValueError("AUTH_SECRET_KEY must be configured when app_env is not 'test'")
+        else:
+            raw_secret = self.auth_secret_key.get_secret_value().strip()
+            lowered = raw_secret.lower()
+            if len(raw_secret) < MIN_AUTH_SECRET_LENGTH:
+                raise ValueError(
+                    f"AUTH_SECRET_KEY must be at least {MIN_AUTH_SECRET_LENGTH} characters"
+                )
+            if any(lowered.startswith(prefix) for prefix in _DISALLOWED_SECRET_PREFIXES):
+                raise ValueError("AUTH_SECRET_KEY must not use a placeholder value")
+            self.auth_secret_key = SecretStr(raw_secret)
+
+        if self.cookie_secure is None:
+            self.cookie_secure = self.app_env in ("staging", "production")
+        elif self.app_env in ("staging", "production") and not self.cookie_secure:
+            raise ValueError("COOKIE_SECURE must be true in staging and production")
+
+        return self
+
+    def resolved_auth_secret(self) -> str:
+        """Return the validated signing secret value."""
+        if self.auth_secret_key is None:
+            raise RuntimeError("AUTH_SECRET_KEY is not configured")
+        return self.auth_secret_key.get_secret_value()
 
 
 @lru_cache
