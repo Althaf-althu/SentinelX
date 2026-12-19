@@ -1,11 +1,12 @@
 """FastAPI dependencies for database sessions, authentication, and CSRF enforcement."""
 
 import logging
+import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Path, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,6 +16,12 @@ from sentinelx_api.models.identity import User, UserSession
 from sentinelx_api.repositories.user_sessions import UserSessionRepository
 from sentinelx_api.security.csrf import validate_csrf_token, validate_origin_or_referer
 from sentinelx_api.security.tokens import SessionTokenClaims, TokenValidationError
+from sentinelx_api.services.tenancy import (
+    GENERIC_TENANT_DENIED_MESSAGE,
+    TenancyService,
+    TenantAccessDeniedError,
+    TenantContext,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,3 +155,88 @@ def require_csrf(
             detail="CSRF validation failed",
         )
     return auth_ctx
+
+
+def _resolve_verified_tenant_context(
+    *,
+    request: Request,
+    tenant_id: uuid.UUID,
+    auth_ctx: AuthenticatedContext,
+    db: Session,
+) -> TenantContext:
+    """Resolve active tenant context without committing inside the dependency."""
+    try:
+        return TenancyService.resolve_tenant_context(
+            db,
+            user=auth_ctx.user,
+            user_session=auth_ctx.session,
+            claims=auth_ctx.claims,
+            tenant_id=tenant_id,
+        )
+    except TenantAccessDeniedError:
+        actor_user_id = auth_ctx.user.id
+        db.rollback()
+        db.close()
+        session_factory: sessionmaker[Session] = request.app.state.session_factory
+        try:
+            with session_factory() as audit_db:
+                try:
+                    TenancyService.record_tenant_denial_audit(
+                        audit_db,
+                        actor_user_id=actor_user_id,
+                        requested_tenant_id=tenant_id,
+                    )
+                    audit_db.commit()
+                except Exception:
+                    audit_db.rollback()
+                    raise
+        except SQLAlchemyError as audit_exc:
+            logger.warning(
+                "Failed to persist tenant denial audit record (%s)",
+                type(audit_exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authorization service unavailable",
+            ) from None
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=GENERIC_TENANT_DENIED_MESSAGE,
+        ) from None
+    except SQLAlchemyError as db_exc:
+        db.rollback()
+        logger.warning("Database error during tenant resolution (%s)", type(db_exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authorization service unavailable",
+        ) from None
+
+
+def get_tenant_context(
+    tenant_id: Annotated[uuid.UUID, Path()],
+    request: Request,
+    auth_ctx: Annotated[AuthenticatedContext, Depends(get_authenticated_session)],
+    db: Annotated[Session, Depends(get_db_session)],
+) -> TenantContext:
+    """Authenticate session, validate path-selected tenant membership, and bind DB context."""
+    return _resolve_verified_tenant_context(
+        request=request,
+        tenant_id=tenant_id,
+        auth_ctx=auth_ctx,
+        db=db,
+    )
+
+
+def get_tenant_context_with_csrf(
+    tenant_id: Annotated[uuid.UUID, Path()],
+    request: Request,
+    auth_ctx: Annotated[AuthenticatedContext, Depends(require_csrf)],
+    db: Annotated[Session, Depends(get_db_session)],
+) -> TenantContext:
+    """Enforce CSRF/origin checks, then validate path-selected tenant membership."""
+    return _resolve_verified_tenant_context(
+        request=request,
+        tenant_id=tenant_id,
+        auth_ctx=auth_ctx,
+        db=db,
+    )

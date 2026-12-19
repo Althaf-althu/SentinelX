@@ -12,6 +12,7 @@ Tenant Isolation & Connection Pooling Design (pre-RLS foundation):
 """
 
 import logging
+import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime
 
@@ -72,12 +73,46 @@ def check_database_health(engine: Engine) -> bool:
         return False
 
 
+def bind_tenant_db_context(
+    session: Session,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    """Bind transaction-scoped tenant and user GUCs on PostgreSQL."""
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        session.execute(
+            text(
+                "SELECT set_config('app.current_tenant_id', :tenant_id, true), "
+                "set_config('app.current_user_id', :user_id, true)"
+            ),
+            {"tenant_id": str(tenant_id), "user_id": str(user_id)},
+        )
+
+
+def bind_user_db_context(session: Session, *, user_id: uuid.UUID) -> None:
+    """Bind transaction-scoped user GUC and clear tenant GUC on PostgreSQL."""
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        session.execute(
+            text(
+                "SELECT set_config('app.current_tenant_id', '', true), "
+                "set_config('app.current_user_id', :user_id, true)"
+            ),
+            {"user_id": str(user_id)},
+        )
+
+
 def session_scope(
     session_factory: sessionmaker[Session],
 ) -> Generator[Session, None, None]:
-    """Yield a database session and ensure it closes after use."""
+    """Yield a database session, roll back on error, and ensure it closes after use."""
     session = session_factory()
     try:
         yield session
+    except Exception:
+        session.rollback()
+        raise
     finally:
         session.close()
