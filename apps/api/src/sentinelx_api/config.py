@@ -4,7 +4,7 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -34,6 +34,74 @@ def _default_env_file() -> Path | None:
     """Return workspace root .env path if present, avoiding hard failures in CI/tests."""
     candidate = Path(__file__).resolve().parents[4] / ".env"
     return candidate if candidate.is_file() else None
+
+
+def _validate_database_url_value(
+    raw_url: str,
+    *,
+    field_name: str,
+    app_env: str,
+    allow_sqlite: bool,
+) -> str:
+    """Validate database URL syntax, scheme, host, and non-placeholder safety."""
+    db_val = raw_url.strip()
+    if not db_val or any(ch.isspace() for ch in db_val):
+        raise ValueError(f"{field_name} must not be empty or contain whitespace")
+    try:
+        parsed = urlparse(db_val)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is malformed") from exc
+
+    allowed_schemes = (
+        ("postgresql", "postgresql+psycopg", "sqlite")
+        if allow_sqlite
+        else (
+            "postgresql",
+            "postgresql+psycopg",
+        )
+    )
+    if parsed.scheme not in allowed_schemes:
+        allowed_desc = ", ".join(allowed_schemes)
+        raise ValueError(f"{field_name} must use one of: {allowed_desc}")
+    if parsed.scheme.startswith("postgresql"):
+        if not parsed.hostname:
+            raise ValueError(f"{field_name} must include a valid hostname")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"{field_name} has an invalid port") from exc
+
+    if app_env in ("staging", "production") and (
+        "local_dev_only" in db_val or "replace_with_" in db_val
+    ):
+        raise ValueError(
+            f"{field_name} must not use development placeholders in staging/production"
+        )
+    return db_val
+
+
+def _extract_normalized_db_username(raw_url: str) -> str | None:
+    """Extract and normalize PostgreSQL username from URL netloc or query string."""
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return None
+
+    candidate = parsed.username
+    if not candidate:
+        query_users = parse_qs(parsed.query, keep_blank_values=False).get("user")
+        if query_users:
+            candidate = query_users[0]
+    if not candidate:
+        return None
+
+    decoded = unquote(candidate).strip()
+    if not decoded:
+        return None
+    if len(decoded) >= 2 and decoded.startswith('"') and decoded.endswith('"'):
+        unescaped = decoded[1:-1].replace('""', '"')
+        return unescaped or None
+    return decoded.lower()
 
 
 def _validate_auth_secret_value(raw_secret: str) -> str:
@@ -72,6 +140,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     database_url: SecretStr | None = None
+    migration_database_url: SecretStr | None = None
     redis_url: SecretStr | None = None
     redis_required: bool = False
 
@@ -162,29 +231,54 @@ class Settings(BaseSettings):
             validated_secret = _validate_auth_secret_value(self.auth_secret_key.get_secret_value())
             self.auth_secret_key = SecretStr(validated_secret)
 
+        is_prod_like = self.app_env in ("staging", "production")
+        allow_sqlite = self.app_env in ("development", "test")
+
         if self.database_url is None:
-            if self.app_env in ("staging", "production"):
+            if is_prod_like:
                 raise ValueError(
                     "DATABASE_URL must be explicitly configured in staging and production"
                 )
             self.database_url = SecretStr(_DEV_DEFAULT_DATABASE_URL)
         else:
-            db_val = self.database_url.get_secret_value().strip()
-            if not db_val or (
-                self.app_env in ("staging", "production")
-                and ("local_dev_only" in db_val or "replace_with_" in db_val)
-            ):
-                raise ValueError(
-                    "DATABASE_URL must not be empty or use dev placeholders in staging/production"
-                )
+            db_val = _validate_database_url_value(
+                self.database_url.get_secret_value(),
+                field_name="DATABASE_URL",
+                app_env=self.app_env,
+                allow_sqlite=allow_sqlite,
+            )
             self.database_url = SecretStr(db_val)
+
+        if self.migration_database_url is not None:
+            mig_val = _validate_database_url_value(
+                self.migration_database_url.get_secret_value(),
+                field_name="MIGRATION_DATABASE_URL",
+                app_env=self.app_env,
+                allow_sqlite=allow_sqlite,
+            )
+            if is_prod_like:
+                runtime_user = _extract_normalized_db_username(self.database_url.get_secret_value())
+                migration_user = _extract_normalized_db_username(mig_val)
+                if runtime_user is None or migration_user is None:
+                    raise ValueError(
+                        "DATABASE_URL and MIGRATION_DATABASE_URL must specify explicit "
+                        "database usernames in staging and production"
+                    )
+                if (
+                    mig_val == self.database_url.get_secret_value()
+                    or runtime_user == migration_user
+                ):
+                    raise ValueError(
+                        "MIGRATION_DATABASE_URL must use a separate database principal "
+                        "from DATABASE_URL in staging and production"
+                    )
+            self.migration_database_url = SecretStr(mig_val)
 
         if self.trust_proxy_headers is True:
             raise ValueError(
                 "TRUST_PROXY_HEADERS is removed; configure TRUSTED_PROXY_CIDRS instead"
             )
 
-        is_prod_like = self.app_env in ("staging", "production")
         redis_needed = self.redis_required or self.rate_limit_enabled
 
         if self.redis_url is None:
@@ -251,10 +345,20 @@ class Settings(BaseSettings):
         return self.auth_secret_key.get_secret_value()
 
     def resolved_database_url(self) -> str:
-        """Return the validated database connection URL."""
+        """Return the validated runtime database connection URL."""
         if self.database_url is None:
             raise RuntimeError("DATABASE_URL is not configured")
         return self.database_url.get_secret_value()
+
+    def resolved_migration_database_url(self) -> str:
+        """Return the migration database URL, failing closed in staging/production."""
+        if self.migration_database_url is not None:
+            return self.migration_database_url.get_secret_value()
+        if self.app_env in ("staging", "production"):
+            raise RuntimeError(
+                "MIGRATION_DATABASE_URL must be configured for migrations in staging and production"
+            )
+        return self.resolved_database_url()
 
     def resolved_redis_url(self) -> str:
         """Return the validated Redis connection URL."""

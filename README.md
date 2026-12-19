@@ -118,6 +118,8 @@ docker compose -f docker-compose.dev.yml up -d
 
 > **Note on Wazuh**: `docker-compose.dev.yml` intentionally excludes Wazuh and its indexer so local development fits comfortably inside 8 GB RAM. Run Wazuh on a separate Linux VM or remote host when testing Sprint 2+ integrations.
 
+*(For PostgreSQL migration vs runtime role separation and bootstrap instructions, see [docs/local-database-roles.md](docs/local-database-roles.md).)*
+
 ### 3. Set up and run `apps/api`
 ```bash
 uv venv --python 3.13 apps/api/.venv

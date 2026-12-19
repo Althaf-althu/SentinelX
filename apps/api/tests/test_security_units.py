@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import jwt
 import pytest
@@ -473,3 +474,146 @@ def test_settings_fail_closed_for_secrets_urls_cookies_and_cors() -> None:
     ):
         with pytest.raises(ValidationError):
             Settings(app_env="test", cors_origins=bad_origin, _env_file=None)
+
+
+def test_migration_database_url_validation_and_role_separation() -> None:
+    # Unset MIGRATION_DATABASE_URL is allowed at API startup in staging/production,
+    # while resolved_migration_database_url() fails closed for migrations.
+    prod_runtime_only = Settings(
+        app_env="production",
+        auth_secret_key=TEST_SECRET,
+        database_url="postgresql+psycopg://sentinelx_app:prod_app_pw@db.internal:5432/sentinelx",
+        rate_limit_enabled=False,
+        _env_file=None,
+    )
+    assert prod_runtime_only.migration_database_url is None
+    with pytest.raises(RuntimeError, match="MIGRATION_DATABASE_URL"):
+        prod_runtime_only.resolved_migration_database_url()
+
+    # Development/test fall back to DATABASE_URL when MIGRATION_DATABASE_URL is unset.
+    dev_fallback = Settings(
+        app_env="development",
+        auth_secret_key=TEST_SECRET,
+        database_url="postgresql+psycopg://sentinelx:dev_pw@localhost:5433/sentinelx",
+        _env_file=None,
+    )
+    assert dev_fallback.resolved_migration_database_url() == dev_fallback.resolved_database_url()
+
+    # Valid distinct runtime and migration principals succeed in staging and production.
+    for env in ("staging", "production"):
+        valid = Settings(
+            app_env=env,
+            auth_secret_key=TEST_SECRET,
+            database_url="postgresql+psycopg://sentinelx_app:prod_app_pw@db.internal:5432/sentinelx",
+            migration_database_url=(
+                "postgresql+psycopg://sentinelx_migrator:prod_mig_pw@db.internal:5432/sentinelx"
+            ),
+            rate_limit_enabled=False,
+            _env_file=None,
+        )
+        assert "sentinelx_migrator" in valid.resolved_migration_database_url()
+
+        # Identical URLs or identical usernames between runtime and migration roles fail closed.
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env=env,
+                auth_secret_key=TEST_SECRET,
+                database_url=TEST_DB_URL,
+                migration_database_url=TEST_DB_URL,
+                rate_limit_enabled=False,
+                _env_file=None,
+            )
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env=env,
+                auth_secret_key=TEST_SECRET,
+                database_url="postgresql+psycopg://shared_user:pw1@db.internal:5432/sentinelx",
+                migration_database_url=(
+                    "postgresql+psycopg://shared_user:pw2@db.internal:5432/sentinelx"
+                ),
+                rate_limit_enabled=False,
+                _env_file=None,
+            )
+        # Percent-encoded, case-folded, query-parameter, and missing usernames are rejected.
+        for eq_runtime, eq_migration in (
+            (
+                "postgresql+psycopg://SENTINELX_APP:pw1@db.internal:5432/sentinelx",
+                "postgresql+psycopg://%73entinelx_app:pw2@db.internal:5432/sentinelx",
+            ),
+            (
+                "postgresql+psycopg://sentinelx_app:pw1@db.internal:5432/sentinelx",
+                "postgresql+psycopg://db.internal:5432/sentinelx?user=SENTINELX_APP",
+            ),
+            (
+                "postgresql+psycopg://%22CustomRole%22:pw1@db.internal:5432/sentinelx",
+                "postgresql+psycopg://db.internal:5432/sentinelx?user=%22CustomRole%22",
+            ),
+            (
+                "postgresql+psycopg://:pw1@db.internal:5432/sentinelx",
+                "postgresql+psycopg://sentinelx_migrator:pw2@db.internal:5432/sentinelx",
+            ),
+            (
+                "postgresql+psycopg://sentinelx_app:pw1@db.internal:5432/sentinelx",
+                "postgresql+psycopg://db.internal:5432/sentinelx?user=%20",
+            ),
+        ):
+            with pytest.raises(ValidationError) as exc_info:
+                Settings(
+                    app_env=env,
+                    auth_secret_key=TEST_SECRET,
+                    database_url=eq_runtime,
+                    migration_database_url=eq_migration,
+                    rate_limit_enabled=False,
+                    _env_file=None,
+                )
+            assert "pw1" not in str(exc_info.value)
+            assert "pw2" not in str(exc_info.value)
+
+        # Quoted case-sensitive roles differing only by case are distinct principals.
+        quoted_distinct = Settings(
+            app_env=env,
+            auth_secret_key=TEST_SECRET,
+            database_url="postgresql+psycopg://%22AppRole%22:pw1@db.internal:5432/sentinelx",
+            migration_database_url=(
+                "postgresql+psycopg://%22approle%22:pw2@db.internal:5432/sentinelx"
+            ),
+            rate_limit_enabled=False,
+            _env_file=None,
+        )
+        assert "AppRole" in quoted_distinct.resolved_database_url()
+
+    # Malformed, unsupported scheme, whitespace, missing host, or dev placeholder values fail.
+    for bad_mig_url in (
+        "",
+        "   ",
+        "mysql+pymysql://u:p@db.internal:3306/sentinelx",
+        "postgresql+psycopg://u:p@/sentinelx",
+        "postgresql+psycopg://u:p@db.internal:5432/sentinelx with_space",
+        "postgresql+psycopg://sentinelx:local_dev_only@localhost:5433/sentinelx",
+        "postgresql+psycopg://sentinelx:replace_with_pw@localhost:5433/sentinelx",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env="production",
+                auth_secret_key=TEST_SECRET,
+                database_url="postgresql+psycopg://sentinelx_app:prod_pw@db.internal:5432/sentinelx",
+                migration_database_url=bad_mig_url,
+                rate_limit_enabled=False,
+                _env_file=None,
+            )
+
+
+def test_bootstrap_dev_roles_sql_contains_no_hardcoded_secrets() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "apps" / "api" / "scripts" / "bootstrap_dev_roles.sql"
+    sql_text = script_path.read_text(encoding="utf-8")
+
+    assert "\\getenv" in sql_text
+    assert "\\set ECHO none" in sql_text
+    assert "NOSUPERUSER" in sql_text
+    assert "NOBYPASSRLS" in sql_text
+    assert "sentinelx_runtime" in sql_text
+    assert "sentinelx_app" in sql_text
+    assert "sentinelx_rls_test" in sql_text
+    assert "PASSWORD '" not in sql_text
+    assert 'PASSWORD "' not in sql_text
