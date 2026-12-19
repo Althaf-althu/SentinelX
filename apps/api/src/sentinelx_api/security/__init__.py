@@ -1,5 +1,7 @@
 """Security primitives for password hashing, signed tokens, rate limits, and CSRF checks."""
 
+from typing import TYPE_CHECKING
+
 from sentinelx_api.security.csrf import (
     parse_origin_tuple,
     validate_csrf_token,
@@ -62,9 +64,11 @@ __all__ = [
     "MIN_PASSWORD_LENGTH",
     "MIN_TOKEN_SECRET_BYTES",
     "RATE_LIMIT_KEY_PURPOSE",
+    "ROLE_PERMISSIONS",
     "InviteTokenClaims",
     "LoginRateLimiter",
     "PasswordHashingBusyError",
+    "Permission",
     "RateLimitBackendUnavailableError",
     "RateLimitCheckResult",
     "RateLimitExceededError",
@@ -85,9 +89,37 @@ __all__ = [
     "normalize_rate_limit_account",
     "parse_origin_tuple",
     "parse_trusted_proxy_networks",
+    "permissions_for_role",
+    "role_has_permission",
     "validate_csrf_token",
     "validate_origin_or_referer",
     "validate_password_policy",
     "verify_dummy_password",
     "verify_password",
 ]
+
+if TYPE_CHECKING:
+    from sentinelx_api.security.permissions import (
+        ROLE_PERMISSIONS,
+        Permission,
+        permissions_for_role,
+        role_has_permission,
+    )
+
+_LAZY_PERMISSION_EXPORTS = frozenset(
+    {
+        "Permission",
+        "ROLE_PERMISSIONS",
+        "permissions_for_role",
+        "role_has_permission",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    """Lazily resolve permission exports to break config -> security -> models cycles."""
+    if name in _LAZY_PERMISSION_EXPORTS:
+        from sentinelx_api.security import permissions
+
+        return getattr(permissions, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

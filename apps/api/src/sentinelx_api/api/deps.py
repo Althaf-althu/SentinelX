@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -15,7 +15,15 @@ from sentinelx_api.db import session_scope
 from sentinelx_api.models.identity import User, UserSession
 from sentinelx_api.repositories.user_sessions import UserSessionRepository
 from sentinelx_api.security.csrf import validate_csrf_token, validate_origin_or_referer
+from sentinelx_api.security.permissions import Permission
 from sentinelx_api.security.tokens import SessionTokenClaims, TokenValidationError
+from sentinelx_api.services.authorization import (
+    GENERIC_PERMISSION_DENIED_MESSAGE,
+    GENERIC_PLATFORM_ADMIN_REQUIRED_MESSAGE,
+    AuthorizationService,
+    PermissionDeniedError,
+    PlatformAdminRequiredError,
+)
 from sentinelx_api.services.tenancy import (
     GENERIC_TENANT_DENIED_MESSAGE,
     TenancyService,
@@ -24,6 +32,8 @@ from sentinelx_api.services.tenancy import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +164,59 @@ def require_csrf(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF validation failed",
         )
+    request.state._csrf_validated = True
     return auth_ctx
+
+
+def _enforce_csrf_if_mutating(
+    request: Request,
+    settings: Settings,
+    auth_ctx: AuthenticatedContext,
+) -> None:
+    """Enforce Origin/Referer and X-CSRF-Token on every non-safe HTTP method."""
+    if request.method.upper() in _SAFE_HTTP_METHODS:
+        return
+    if getattr(request.state, "_csrf_validated", False):
+        return
+    require_trusted_origin(request, settings)
+    header_token = request.headers.get("X-CSRF-Token")
+    if not validate_csrf_token(header_token, auth_ctx.claims.csrf_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF validation failed",
+        )
+    request.state._csrf_validated = True
+
+
+def _persist_isolated_denial_audit(
+    *,
+    request: Request,
+    db: Session,
+    audit_label: str,
+    audit_writer: Callable[[Session], None],
+) -> None:
+    """Roll back and close request db, then commit an isolated denial audit record."""
+    db.rollback()
+    db.close()
+    session_factory: sessionmaker[Session] = request.app.state.session_factory
+    try:
+        with session_factory() as audit_db:
+            try:
+                audit_writer(audit_db)
+                audit_db.commit()
+            except Exception:
+                audit_db.rollback()
+                raise
+    except SQLAlchemyError as audit_exc:
+        logger.warning(
+            "Failed to persist %s audit record (%s)",
+            audit_label,
+            type(audit_exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authorization service unavailable",
+        ) from None
 
 
 def _resolve_verified_tenant_context(
@@ -175,30 +237,16 @@ def _resolve_verified_tenant_context(
         )
     except TenantAccessDeniedError:
         actor_user_id = auth_ctx.user.id
-        db.rollback()
-        db.close()
-        session_factory: sessionmaker[Session] = request.app.state.session_factory
-        try:
-            with session_factory() as audit_db:
-                try:
-                    TenancyService.record_tenant_denial_audit(
-                        audit_db,
-                        actor_user_id=actor_user_id,
-                        requested_tenant_id=tenant_id,
-                    )
-                    audit_db.commit()
-                except Exception:
-                    audit_db.rollback()
-                    raise
-        except SQLAlchemyError as audit_exc:
-            logger.warning(
-                "Failed to persist tenant denial audit record (%s)",
-                type(audit_exc).__name__,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Authorization service unavailable",
-            ) from None
+        _persist_isolated_denial_audit(
+            request=request,
+            db=db,
+            audit_label="tenant denial",
+            audit_writer=lambda audit_db: TenancyService.record_tenant_denial_audit(
+                audit_db,
+                actor_user_id=actor_user_id,
+                requested_tenant_id=tenant_id,
+            ),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=GENERIC_TENANT_DENIED_MESSAGE,
@@ -240,3 +288,75 @@ def get_tenant_context_with_csrf(
         auth_ctx=auth_ctx,
         db=db,
     )
+
+
+def require_tenant_permission(permission: Permission) -> Callable[..., TenantContext]:
+    """Build a reusable FastAPI dependency enforcing auth, CSRF, tenant, and RBAC."""
+
+    def _dependency(
+        tenant_id: Annotated[uuid.UUID, Path()],
+        request: Request,
+        auth_ctx: Annotated[AuthenticatedContext, Depends(get_authenticated_session)],
+        db: Annotated[Session, Depends(get_db_session)],
+        settings: Annotated[Settings, Depends(get_settings_dep)],
+    ) -> TenantContext:
+        _enforce_csrf_if_mutating(request, settings, auth_ctx)
+        tenant_ctx = _resolve_verified_tenant_context(
+            request=request,
+            tenant_id=tenant_id,
+            auth_ctx=auth_ctx,
+            db=db,
+        )
+        try:
+            AuthorizationService.ensure_tenant_permission(tenant_ctx, permission)
+        except PermissionDeniedError:
+            verified_tenant_id = tenant_ctx.tenant.id
+            actor_user_id = tenant_ctx.user.id
+            role = tenant_ctx.role
+            _persist_isolated_denial_audit(
+                request=request,
+                db=db,
+                audit_label="permission denial",
+                audit_writer=lambda audit_db: AuthorizationService.record_permission_denial_audit(
+                    audit_db,
+                    tenant_id=verified_tenant_id,
+                    actor_user_id=actor_user_id,
+                    role=role,
+                    permission=permission,
+                ),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=GENERIC_PERMISSION_DENIED_MESSAGE,
+            ) from None
+        return tenant_ctx
+
+    return _dependency
+
+
+def require_platform_admin(
+    request: Request,
+    auth_ctx: Annotated[AuthenticatedContext, Depends(get_authenticated_session)],
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
+) -> AuthenticatedContext:
+    """Enforce auth, mandatory CSRF on unsafe methods, and platform-admin privilege."""
+    _enforce_csrf_if_mutating(request, settings, auth_ctx)
+    try:
+        AuthorizationService.ensure_platform_admin(auth_ctx.user)
+    except PlatformAdminRequiredError:
+        actor_user_id = auth_ctx.user.id
+        _persist_isolated_denial_audit(
+            request=request,
+            db=db,
+            audit_label="platform-admin denial",
+            audit_writer=lambda audit_db: AuthorizationService.record_platform_admin_denial_audit(
+                audit_db,
+                actor_user_id=actor_user_id,
+            ),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=GENERIC_PLATFORM_ADMIN_REQUIRED_MESSAGE,
+        ) from None
+    return auth_ctx
